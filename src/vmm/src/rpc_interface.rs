@@ -25,7 +25,6 @@ use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
 use crate::seccomp::BpfThreadMap;
-use crate::vstate::memory::GuestMemory;
 use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
@@ -49,6 +48,8 @@ use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, RateLimiterUpdate};
+use crate::vstate::memory::{DirtyMemoryRanges, GuestMemory};
+use crate::vstate::vm::VmError;
 
 /// This enum represents the public interface of the VMM. Each action contains various
 /// bits of information (ids, paths, etc.).
@@ -74,6 +75,8 @@ pub enum VmmAction {
     GetBalloonStats,
     /// Get complete microVM configuration in JSON format.
     GetFullVmConfig,
+    /// Get dirty guest memory ranges. Post-boot only.
+    GetDirtyMemoryRanges,
     /// Get guest memory region mappings. Post-boot only.
     GetGuestMemoryRegions,
     /// Get MMDS contents.
@@ -171,6 +174,8 @@ pub enum VmmActionError {
     BootSource(#[from] BootSourceConfigError),
     /// Create snapshot error: {0}
     CreateSnapshot(#[from] CreateSnapshotError),
+    /// Dirty memory ranges error: {0}
+    DirtyMemoryRanges(#[from] VmError),
     /// Configure CPU error: {0}
     ConfigureCpu(#[from] GuestConfigError),
     /// Drive config error: {0}
@@ -238,6 +243,8 @@ pub enum VmmData {
     Empty,
     /// The complete microVM configuration in JSON format.
     FullVmConfig(VmmConfig),
+    /// The dirty guest memory ranges.
+    DirtyMemoryRanges(DirtyMemoryRanges),
     /// The guest memory region mappings.
     GuestMemoryRegions(Vec<GuestRegionUffdMapping>),
     /// The microVM configuration represented by `VmConfig`.
@@ -509,6 +516,7 @@ impl<'a> PrebootApiController<'a> {
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | FlushMetrics
+            | GetDirtyMemoryRanges
             | GetGuestMemoryRegions
             | Pause
             | Resume
@@ -729,6 +737,7 @@ impl RuntimeApiController {
             GetFullVmConfig => Ok(VmmData::FullVmConfig(
                 self.vmm.lock().expect("Poisoned lock").full_config(),
             )),
+            GetDirtyMemoryRanges => self.get_dirty_memory_ranges(),
             GetGuestMemoryRegions => self.get_guest_memory_regions(),
             GetMemoryHotplugStatus => self
                 .vmm
@@ -990,6 +999,19 @@ impl RuntimeApiController {
         Ok(VmmData::GuestMemoryRegions(mappings))
     }
 
+    /// Returns dirty memory ranges for external snapshot packaging.
+    ///
+    /// The query is logically non-clearing: if reading KVM's dirty log clears
+    /// KVM state, the VM stores those dirty bits back into Firecracker's
+    /// internal bitmap before this method returns.
+    fn get_dirty_memory_ranges(&self) -> Result<VmmData, VmmActionError> {
+        let locked_vmm = self.vmm.lock().expect("Poisoned lock");
+        let ranges = locked_vmm.vm.as_kvm().ok_or_else(|| {
+                VmmActionError::NotSupported("dirty memory ranges requires KVM".to_string())
+            })?.get_dirty_memory_ranges_preserve()?;
+        Ok(VmmData::DirtyMemoryRanges(ranges))
+    }
+
     /// Updates block device properties:
     ///  - path of the host file backing the emulated block device, update the disk image on the
     ///    device and its virtio configuration
@@ -1243,6 +1265,7 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::Pause));
         check_unsupported(preboot_request(VmmAction::Resume));
         check_unsupported(preboot_request(VmmAction::GetBalloonStats));
+        check_unsupported(preboot_request(VmmAction::GetDirtyMemoryRanges));
         check_unsupported(preboot_request(VmmAction::GetGuestMemoryRegions));
         check_unsupported(preboot_request(VmmAction::UpdateBalloon(
             BalloonUpdateConfig { amount_mib: 0 },
@@ -1320,6 +1343,18 @@ mod tests {
                 }
             }
             other => panic!("Expected GuestMemoryRegions, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_runtime_get_dirty_memory_ranges() {
+        let result = runtime_request(VmmAction::GetDirtyMemoryRanges).unwrap();
+        match result {
+            VmmData::DirtyMemoryRanges(dirty_ranges) => {
+                assert_eq!(dirty_ranges.page_size, 4096);
+                assert_ne!(dirty_ranges.memory_size, 0);
+            }
+            other => panic!("Expected DirtyMemoryRanges, got {:?}", other),
         }
     }
 
